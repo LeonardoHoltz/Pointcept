@@ -30,6 +30,7 @@ from pointcept.datasets import build_dataset, point_collate_fn, collate_fn
 from pointcept.models import build_model
 from pointcept.utils.logger import get_root_logger
 from pointcept.utils.optimizer import build_optimizer
+from pointcept.utils.dust import DUST
 from pointcept.utils.scheduler import build_scheduler
 from pointcept.utils.events import EventStorage, ExceptionWriter
 from pointcept.utils.registry import Registry
@@ -189,6 +190,7 @@ class Trainer(TrainerBase):
             # deprecated warning
             auto_cast = torch.cuda.amp.autocast
 
+        dust = isinstance(self.optimizer, DUST)
         input_dict = self.comm_info["input_dict"]
         for key in input_dict.keys():
             if isinstance(input_dict[key], torch.Tensor):
@@ -202,13 +204,23 @@ class Trainer(TrainerBase):
         with auto_cast(
             enabled=self.cfg.enable_amp, dtype=AMP_DTYPE[self.cfg.amp_dtype]
         ):
-            output_dict = self.model(input_dict)
-            loss = (
-                output_dict["loss"] / self.cfg.gradient_accumulation_steps
-            )  # scale loss
+            if dust:
+                # forward-only gradient estimate replaces backward; grads are already unscaled
+                output_dict = dict(
+                    loss=self.optimizer.estimate(
+                        input_dict, scale=1 / self.cfg.gradient_accumulation_steps
+                    )
+                )
+            else:
+                output_dict = self.model(input_dict)
+                loss = (
+                    output_dict["loss"] / self.cfg.gradient_accumulation_steps
+                )  # scale loss
 
         # Backward pass
-        if self.cfg.enable_amp:
+        if dust:
+            pass
+        elif self.cfg.enable_amp:
             self.scaler.scale(loss).backward()
         else:
             loss.backward()
@@ -216,7 +228,7 @@ class Trainer(TrainerBase):
 
         # Perform optimizer step only when enough gradients have accumulated
         if self._gradient_accumulation_counter >= self.cfg.gradient_accumulation_steps:
-            if self.cfg.enable_amp:
+            if self.cfg.enable_amp and not dust:
                 self.scaler.unscale_(self.optimizer)
                 if self.cfg.clip_grad is not None:
                     torch.nn.utils.clip_grad_norm_(

@@ -10,6 +10,7 @@ import torch
 from pointcept.utils.logger import get_root_logger
 from pointcept.utils.registry import Registry
 from .muon_kimi import *
+from .dust import DUST
 
 OPTIMIZERS = Registry("optimizers")
 
@@ -18,10 +19,13 @@ OPTIMIZERS.register_module(module=torch.optim.SGD, name="SGD")
 OPTIMIZERS.register_module(module=torch.optim.Adam, name="Adam")
 OPTIMIZERS.register_module(module=torch.optim.AdamW, name="AdamW")
 OPTIMIZERS.register_module(module=MuonKIMI, name="Muon_KIMI")
+OPTIMIZERS.register_module(module=DUST, name="DUST")
 
 
 def build_optimizer(cfg, model, param_dicts=None):
     cfg = copy.deepcopy(cfg)
+    if cfg.type == "DUST":
+        cfg.model = model  # DUST estimates gradients by running the model itself
     if param_dicts is None:
         cfg.params = model.parameters()
     else:
