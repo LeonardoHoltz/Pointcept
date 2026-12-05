@@ -325,13 +325,17 @@ class InferenceService:
     def _ceteris(self, header, arrays, data_dict, log):
         spec = header["ceteris_paribus"]
         mask = self._mask(arrays, data_dict)
-        offsets = spec["offsets"]
+        # A rotation sweep carries its angles (radians) in its own block.
+        rotation = spec.get("rotation")
+        offsets = rotation["angles"] if rotation else spec["offsets"]
         log(f"  ceteris paribus: instance {spec.get('instance')}, "
-            f"{int(mask.sum()):,} masked points, {len(offsets)} positions, one request")
+            f"{int(mask.sum()):,} masked points, {len(offsets)} "
+            f"{'angles' if rotation else 'positions'}, one request")
 
         out = self.engine.ceteris_paribus(
             data_dict, mask, spec.get("direction", [0, 0, 1]), offsets,
             on_progress=lambda i, total: log(f"    position {i}/{total}"),
+            rotation_axis=rotation["axis"] if rotation else None,
         )
         # `logits`, not `probs`: one forward per position, sent raw, and the
         # viewer applies the softmax itself when it plots a class.
@@ -340,6 +344,9 @@ class InferenceService:
             num_points=int(header.get("num_points", data_dict["coord"].shape[0])),
             classes=self.classes,
             class_names=self.class_names,
+            # Says the rotation was honoured, so a service that ignores the block
+            # fails loudly instead of returning a flat curve.
+            rotated=bool(rotation),
         )
 
     # -- saliency --------------------------------------------------------

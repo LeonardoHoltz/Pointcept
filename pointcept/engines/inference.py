@@ -282,8 +282,16 @@ class InferenceEngine:
 
     # -- ceteris paribus ---------------------------------------------------
 
+    @staticmethod
+    def _rotation(axis, angle):
+        """Rodrigues: the 3x3 matrix turning `angle` radians about unit `axis`."""
+        x, y, z = np.asarray(axis, dtype=np.float64) / np.linalg.norm(axis)
+        k = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+        return np.eye(3) + np.sin(angle) * k + (1 - np.cos(angle)) * (k @ k)
+
     @torch.inference_mode()
-    def ceteris_paribus(self, data_dict, mask, direction, offsets, on_progress=None):
+    def ceteris_paribus(self, data_dict, mask, direction, offsets, on_progress=None,
+                        rotation_axis=None):
         """
         Holds the scene still, slides one object along `direction`, and reports
         the object's own raw logits at each stop -- [S, K, M].
@@ -291,6 +299,11 @@ class InferenceEngine:
         The rest of the scene is genuinely untouched: only the masked
         coordinates move between positions, so a change in the curve can only
         come from where the object sits.
+
+        With `rotation_axis`, `offsets` are angles in radians instead, and the
+        object turns about that axis through its own bounding-box centre. Its
+        normals turn with it: a rotated chair whose normals still pointed the
+        old way would be a different object, not the same one at a new angle.
         """
         sel = np.asarray(mask).astype(bool).reshape(-1)
         if sel.sum() == 0:
@@ -306,12 +319,23 @@ class InferenceEngine:
         # would have to rotate `direction` with it.
         moving = self._mask_in_canonical(sel, canonical, meta)
         base = np.asarray(canonical["coord"], dtype=np.float32)
+        normal = canonical.get("normal")
+        # Taken in the canonical frame itself, so no frame conversion is needed:
+        # the shipped transforms only translate, which moves pivot and points alike.
+        pivot = (base[moving].min(0) + base[moving].max(0)) / 2
         out = np.empty((offsets.size, self.num_classes, int(sel.sum())), dtype=np.float32)
 
         for s, offset in enumerate(offsets):
             step = dict(canonical)
             step["coord"] = base.copy()
-            step["coord"][moving] += direction * float(offset)
+            if rotation_axis is None:
+                step["coord"][moving] += direction * float(offset)
+            else:
+                rot = self._rotation(rotation_axis, float(offset)).astype(np.float32)
+                step["coord"][moving] = (base[moving] - pivot) @ rot.T + pivot
+                if normal is not None:
+                    step["normal"] = np.array(normal, copy=True)
+                    step["normal"][moving] = normal[moving] @ rot.T
             logits = self._predict_canonical(step, meta)
             # Masked points in ascending index order: exactly what the viewer
             # sliced out of xyz, so the two line up without a second mapping.
