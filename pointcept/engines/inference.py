@@ -525,6 +525,624 @@ class InferenceEngine:
             )
         return values / peak
 
+    # -- feature visualisation ---------------------------------------------
+
+    def _feat_keys(self):
+        """What the config concatenates into `feat`, in order."""
+        for entry in self.cfg.data.test.test_cfg.get("post_transform", []):
+            if entry.get("type") == "Collect":
+                return tuple(entry.get("feat_keys", ()))
+        return ()
+
+    def feature_viz(self, target_class, num_points=4096, steps=300, lr=0.05,
+                    extent=2.0, seed=0, sparsity=0.5, on_progress=None):
+        """
+        What does this class look like to the model?
+
+        Activation maximisation: start from a cube of random points with random
+        colours and optimise the coordinates and the colours -- nothing else --
+        to maximise the mean logit for one class. The result is not a scene the
+        model saw, it is the input the model most wants to call that class.
+
+        Geometry is optimised as **occupancy on a fixed lattice**, not by moving
+        points. Moving them cannot work here: the backbone turns coordinates
+        into `grid_coord`, then into an integer z-order code, then into an
+        argsort -- a permutation. There is no derivative of "in what order the
+        points are visited" with respect to where they are.
+
+        So the points stay put, one per voxel of a cube, and each carries a
+        learnable occupancy in 0..1 that scales its features. Shape then means
+        which voxels carry weight, which is differentiable because nothing is
+        floored on the way. A point at occupancy 0 is not quite an empty voxel --
+        it is still in the sequence the attention runs over, just with null
+        features -- so read the result as "where the evidence is", not as a mesh.
+
+        `sparsity` is what makes that a shape rather than a full cube: without
+        pressure to turn voxels off, every occupancy saturates at 1.
+        """
+        keys = self._feat_keys()
+        width = 3 * len(keys)           # color, normal and coord are all 3-wide
+        if width == 0:
+            raise ValueError("this config collects no `feat`, so there is nothing to optimise")
+        if any(k.endswith("coord") for k in keys):
+            # This config feeds the position in as a *feature*, so `feat` would
+            # carry a copy of the coordinates -- and the random block built below
+            # would disagree with the `coord` tensor passed beside it. Rather than
+            # show the model two different positions for the same point, stop.
+            # Wiring the two together is also what would make positions genuinely
+            # optimisable here; see the README.
+            raise ValueError(
+                f"this config collects {keys} -- the position is one of the features, "
+                "which feature visualisation does not wire up yet"
+            )
+        if self.grid_size is None:
+            raise ValueError("feature visualisation needs a grid size; pass --grid-size")
+
+        cls = int(target_class)
+        if not 0 <= cls < self.num_classes:
+            raise ValueError(f"class {cls} is outside this model's 0..{self.num_classes - 1}")
+
+        # One point per voxel of a cube, so every candidate position exists from
+        # the start and only its occupancy has to be found.
+        side = max(2, round(num_points ** (1 / 3)))
+        spacing = max(float(extent) / side, float(self.grid_size))
+        axis = (torch.arange(side, device=self.device, dtype=torch.float32) - (side - 1) / 2) * spacing
+        coord = torch.stack(torch.meshgrid(axis, axis, axis, indexing="ij"), dim=-1).reshape(-1, 3)
+        num_points = coord.shape[0]
+
+        g = torch.Generator(device=self.device).manual_seed(int(seed))
+        feat = torch.rand((num_points, width), generator=g, device=self.device)
+        for i, key in enumerate(keys):
+            if key == "normal":
+                block = feat[:, i * 3:i * 3 + 3] * 2 - 1
+                feat[:, i * 3:i * 3 + 3] = block / block.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        feat = feat.requires_grad_(True)
+        # Occupancy as a logit, starting at sigmoid(0) = 0.5: everything half on.
+        alpha = torch.zeros(num_points, 1, device=self.device).requires_grad_(True)
+        offset = torch.tensor([num_points], dtype=torch.int64, device=self.device)
+        grid = torch.floor(coord.double() / self.grid_size).to(torch.int32)
+        grid = grid - grid.min(dim=0).values
+
+        opt = torch.optim.Adam([feat, alpha], lr=float(lr))
+        history = []
+        with torch.enable_grad():
+            for step in range(int(steps)):
+                occ = torch.sigmoid(alpha)
+                logits = self.model({
+                    "coord": coord, "grid_coord": grid, "feat": feat * occ, "offset": offset,
+                })["seg_logits"]
+                # Weighted by occupancy: a voxel that is off should not get a
+                # vote on how well the class is being maximised.
+                score = (logits[:, cls] * occ.squeeze(1)).sum() / occ.sum().clamp(min=1e-6)
+                loss = -score + float(sparsity) * occ.mean()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+                with torch.no_grad():
+                    # Keep each block of `feat` in the range the model was fed:
+                    # colour is 0..1 (NormalizeColor divides by 255), a normal is
+                    # a unit vector in -1..1. Clamping the lot to 0..1 would pin
+                    # the normals to one octant and never unit-length them.
+                    for i, key in enumerate(keys):
+                        cols = slice(i * 3, i * 3 + 3)
+                        if key == "color":
+                            feat[:, cols].clamp_(0.0, 1.0)
+                        elif key == "normal":
+                            feat[:, cols] /= feat[:, cols].norm(dim=1, keepdim=True).clamp(min=1e-6)
+                history.append(float(score))
+                if on_progress and (step % 10 == 0 or step + 1 == int(steps)):
+                    on_progress(step + 1, int(steps), history[-1])
+
+        occupancy = torch.sigmoid(alpha).detach().squeeze(1)
+        return {
+            "coord": coord.detach().float().cpu().numpy(),
+            "feat": feat.detach().float().cpu().numpy(),
+            "occupancy": occupancy.float().cpu().numpy(),
+            "feat_keys": keys,
+            "history": history,
+            "class": cls,
+            "side": side,
+            "spacing": spacing,
+            "occupied": int((occupancy > 0.5).sum()),
+        }
+
+    def _fv_cloud(self, keys, width, num_points, extent, g):
+        """A noise cloud: positions in a cube, colours in 0..1, normals as units."""
+        rand = lambda *shape: torch.rand(shape, generator=g, device=self.device)
+        coord = (rand(num_points, 3) - 0.5) * float(extent)
+        feat = rand(num_points, width)
+        for i, key in enumerate(keys):
+            if key == "normal":
+                block = feat[:, i * 3:i * 3 + 3] * 2 - 1
+                feat[:, i * 3:i * 3 + 3] = block / block.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        return coord, feat
+
+    def _fv_clamp(self, feat, keys):
+        """Each block back into the range the model was trained on."""
+        for i, key in enumerate(keys):
+            cols = slice(i * 3, i * 3 + 3)
+            if key == "color":
+                feat[:, cols].clamp_(0.0, 1.0)
+            elif key == "normal":
+                feat[:, cols] /= feat[:, cols].norm(dim=1, keepdim=True).clamp(min=1e-6)
+        return feat
+
+    def _fv_checks(self, target_class):
+        cls = int(target_class)
+        if not 0 <= cls < self.num_classes:
+            raise ValueError(f"class {cls} is outside this model's 0..{self.num_classes - 1}")
+        keys = self._feat_keys()
+        width = 3 * len(keys)
+        if width == 0:
+            raise ValueError("this config collects no `feat`, so there is nothing to search")
+        if any(k.endswith("coord") for k in keys):
+            raise ValueError(f"this config collects {keys} -- position as a feature is not wired up")
+        if self.grid_size is None:
+            raise ValueError("feature search needs a grid size; pass --grid-size")
+        return cls, keys, width
+
+    def _fv_scorer(self, cls, offset):
+        def score(c, f):
+            grid = torch.floor(c.double() / self.grid_size).to(torch.int32)
+            grid = grid - grid.min(dim=0).values
+            out = self.model({"coord": c, "grid_coord": grid, "feat": f, "offset": offset})
+            return float(out["seg_logits"][:, cls].mean())
+        return score
+
+    @torch.inference_mode()
+    def feature_grow(self, target_class, seeds=10, add=4, iters=400, extent=1.0,
+                     radius=0.01, max_points=4096, population=1, kind="grow",
+                     jitter=0.0, saturation=12, seed=0, on_progress=None):
+        """
+        The opposite of `feature_prune`: build the cloud up instead of carving.
+
+        Start from a handful of points and, each round, propose `add` new ones
+        in a ball around one that is already there. Score the cloud with them,
+        keep them if the class logit improved. Growth is local by construction,
+        which is the point -- a point dropped anywhere in the cube would be
+        noise, while a point beside an existing one extends whatever structure
+        is already forming.
+
+        `radius` is a **minimum spacing**, honoured by the whole cloud: no two
+        points, seeds included, ever end up closer than that to each other. New
+        points are drawn in the shell just outside it and rejected if they crowd
+        anything already there, so the body grows outward at a fixed density
+        instead of piling up where the score happens to like it.
+
+        With `population` > 1 this becomes a (1, λ) evolution strategy: each
+        round proposes that many *different* sets of new points, scores them
+        all, and takes the best. One forward per individual.
+
+        `kind` picks the proposal. With "plane" it stops being isotropic: each individual
+        carries a candidate surface normal and draws its new points in the plane
+        orthogonal to it, with `jitter` of the direction let back out of that
+        plane. The winner's normal survives into the next round, mutated, so the
+        orientation is searched alongside the points. Isotropic growth cannot
+        build a plane -- coplanar runs are astronomically unlikely when every
+        direction on the sphere is as likely as any other -- which is what makes
+        a flat surface unreachable without this.
+
+        With "shell" the plane becomes *local*, which is what a scanned object
+        actually is. Measured on a real ScanNet chair voxelised at the model's
+        0.02 m: 12.5 neighbours within two voxels -- what a flat surface sampled
+        on that grid gives, pi * 2^2 = 12.6 -- against 6.9 for a grown blob,
+        whose neighbourhoods are both half-empty and three-dimensional. So this
+        mode draws a parent only from points whose disc is not yet full, takes
+        the direction in that parent's own tangent plane (PCA of its
+        neighbours), steps exactly `radius` instead of a random r..2r, and
+        throws away a candidate landing where `saturation` points already are.
+        The parent's tangent normal is also written into the point's `normal`
+        feature, so the geometry and the features finally agree: elsewhere they
+        are random unit vectors, a combination no scan contains.
+
+        `radius` is also the control: set it large enough to cover the whole
+        cube and the proposals stop being neighbours, which says how much of any
+        gain came from locality rather than from simply having more points.
+        """
+        cls, keys, width = self._fv_checks(target_class)
+        g = torch.Generator(device=self.device).manual_seed(int(seed))
+        r = float(radius)
+
+        def spaced(cand, pts):
+            """Which candidates clear `r` from every point already placed."""
+            if pts.shape[0] == 0:
+                return torch.ones(cand.shape[0], dtype=torch.bool, device=self.device)
+            return torch.cdist(cand, pts).min(dim=1).values >= r
+
+        def shell(parent, k, normal=None, tight=False):
+            """k points in the shell r..2r around their parents.
+
+            With a normal, the directions are projected into its plane and then
+            let `jitter` back out of it, so the body spreads as a surface.
+            """
+            direction = torch.randn((k, 3), generator=g, device=self.device)
+            if normal is not None:
+                n = normal.view(1, 3)
+                direction = direction - (direction * n).sum(dim=1, keepdim=True) * n
+                direction = direction + float(jitter) * torch.randn(
+                    (k, 1), generator=g, device=self.device) * n
+            direction /= direction.norm(dim=1, keepdim=True).clamp(min=1e-6)
+            # A fixed step packs towards the full disc; a random r..2r scatters.
+            span = r * 1.02 if tight else r * (1 + torch.rand(
+                (k, 1), generator=g, device=self.device))
+            return parent + direction * span
+
+        def accept(cand, pts):
+            """Keep candidates that clear `pts` and each other, one at a time."""
+            out = []
+            for i in range(cand.shape[0]):
+                one = cand[i:i + 1]
+                placed = pts if not out else torch.cat([pts, torch.cat(out)])
+                if bool(spaced(one, placed)[0]):
+                    out.append(one)
+            return torch.cat(out) if out else cand[:0]
+
+        # Seeds obey the same spacing, and grow out of one point, so the body is
+        # a single cluster rather than `seeds` scattered nuclei.
+        planar, local = kind == "plane", kind == "shell"
+        sat = int(saturation)
+        nidx = keys.index("normal") if "normal" in keys else None
+        normal = None
+        if planar or local:
+            normal = torch.randn(3, generator=g, device=self.device)
+            normal = normal / normal.norm()
+        coord = torch.zeros((1, 3), device=self.device)
+        guard = 0
+        while coord.shape[0] < int(seeds) and guard < 200:
+            parent = coord[torch.randint(0, coord.shape[0], (int(seeds),), generator=g, device=self.device)]
+            coord = torch.cat([coord, accept(shell(parent, int(seeds), normal), coord)])
+            guard += 1
+        coord = coord[:int(seeds)]
+        _, feat = self._fv_cloud(keys, width, coord.shape[0], extent, g)
+
+        def score_of(c, f):
+            n = int(c.shape[0])
+            offset = torch.tensor([n], dtype=torch.int64, device=self.device)
+            grid = torch.floor(c.double() / self.grid_size).to(torch.int32)
+            grid = grid - grid.min(dim=0).values
+            out = self.model({"coord": c, "grid_coord": grid, "feat": f, "offset": offset})
+            return float(out["seg_logits"][:, cls].mean())
+
+        def tangent(j, d):
+            """Normal of point j's own neighbourhood, or None if it has too few."""
+            nb = coord[d[j] <= 3 * r]
+            if nb.shape[0] < 4:
+                return None
+            c = nb - nb.mean(dim=0, keepdim=True)
+            return torch.linalg.eigh(c.T @ c)[1][:, 0]
+
+        def propose_local(k):
+            """Points on the frontier of the sheet, in their parent's tangent plane."""
+            d = torch.cdist(coord, coord)
+            deg = ((d > 1e-9) & (d <= 2 * r)).sum(dim=1)
+            free = (deg < sat).nonzero().flatten()
+            if free.numel() == 0:
+                return coord[:0], feat[:0]
+            pick = free[torch.randint(0, free.numel(), (k,), generator=g, device=self.device)]
+            fresh, normals = [], []
+            for j in pick.tolist():
+                n = tangent(j, d)
+                cand = shell(coord[j:j + 1], 1, n, tight=True)
+                placed = coord if not fresh else torch.cat([coord] + fresh)
+                near = torch.cdist(cand, placed)[0]
+                if float(near.min()) < r or int((near <= 2 * r).sum()) >= sat:
+                    continue        # crowds the sheet, or fills it in
+                fresh.append(cand)
+                normals.append(n)
+            if not fresh:
+                return coord[:0], feat[:0]
+            fresh = torch.cat(fresh)
+            fresh_feat = self._fv_clamp(
+                torch.rand((fresh.shape[0], width), generator=g, device=self.device), keys)
+            if nidx is not None:
+                for i, n in enumerate(normals):
+                    if n is not None:
+                        fresh_feat[i, nidx * 3:nidx * 3 + 3] = n
+            return fresh, fresh_feat
+
+        best = score_of(coord, feat)
+        history = [best]
+        accepted = 0
+
+        def propose(k, normal=None):
+            parent = coord[torch.randint(0, coord.shape[0], (k,), generator=g, device=self.device)]
+            fresh = accept(shell(parent, k, normal), coord)
+            fresh_feat = self._fv_clamp(
+                torch.rand((fresh.shape[0], width), generator=g, device=self.device), keys)
+            return fresh, fresh_feat
+
+        for it in range(int(iters)):
+            if coord.shape[0] >= int(max_points):
+                break
+            k = int(add)
+            # The population: several different sets of new points, scored, best
+            # one kept. With population 1 this is the plain accept/reject climb.
+            champion, champion_value, champion_normal = None, -float("inf"), normal
+            lam = max(1, int(population))
+            for i in range(lam):
+                # Individual 0 keeps the champion's plane; the others tilt it, so
+                # the orientation is searched together with the points.
+                n_i = normal
+                if planar and i > 0:
+                    n_i = normal + 0.15 * torch.randn(3, generator=g, device=self.device)
+                    n_i = n_i / n_i.norm().clamp(min=1e-6)
+                fresh_coord, fresh_feat = propose_local(k) if local else propose(k, n_i)
+                if fresh_coord.shape[0] == 0:
+                    continue        # everything proposed crowded the cloud
+                trial_coord = torch.cat([coord, fresh_coord])
+                trial_feat = torch.cat([feat, fresh_feat])
+                value = score_of(trial_coord, trial_feat)
+                if value > champion_value:
+                    champion, champion_value = (trial_coord, trial_feat), value
+                    champion_normal = n_i
+            if champion_value > best:
+                coord, feat = champion
+                normal = champion_normal
+                best = champion_value
+                accepted += 1
+            history.append(best)
+            if on_progress and ((it + 1) % 20 == 0 or it + 1 == int(iters)):
+                on_progress(it + 1, int(iters), best)
+
+        n = int(coord.shape[0])
+        size = (coord.max(dim=0).values - coord.min(dim=0).values).float().cpu().numpy()
+        return {
+            "dims": [float(v) for v in size],
+            "min_spacing": r,
+            "coord": coord.float().cpu().numpy(),
+            "feat": feat.float().cpu().numpy(),
+            "occupancy": np.ones(n, dtype=np.float32),
+            "feat_keys": keys,
+            "history": history,
+            "class": cls,
+            "side": 0,
+            "spacing": float(accepted),
+            "occupied": n,
+        }
+
+    @torch.inference_mode()
+    def feature_prune(self, target_class, num_points=16384, iters=300, extent=1.0,
+                      radius=0.08, keep_floor=0.1, seed=0, on_progress=None):
+        """
+        Carve a noise cloud by throwing points away.
+
+        Start from a dense cube of noise and bite **neighbourhoods** out of its
+        boundary: pick a point on the outside, remove every kept point within
+        `radius` of it, score the cloud without them, keep the cut if the class
+        logit went up. The points are genuinely gone, not zeroed.
+
+        Removing a *region* is the part that matters. Deleting scattered points
+        leaves the survivors just as random as before -- measured, it buys
+        nothing -- because a per-point segmentation model reads the local
+        neighbourhood of each voxel, and scattering holes through a cloud does
+        not change what those neighbourhoods look like. Carving from the
+        boundary does: it leaves faces and edges, which is what a surface scan
+        actually is, and what the model was trained on.
+
+        `keep_floor` is the brake. Without it the search would happily shrink to
+        the three luckiest points, whose mean logit is high and whose meaning is
+        nil.
+        """
+        cls, keys, width = self._fv_checks(target_class)
+        g = torch.Generator(device=self.device).manual_seed(int(seed))
+        coord, feat = self._fv_cloud(keys, width, num_points, extent, g)
+
+        def score_of(idx):
+            """Mean logit, and each surviving point's own logit for the class."""
+            n = int(idx.numel())
+            offset = torch.tensor([n], dtype=torch.int64, device=self.device)
+            c = coord[idx]
+            grid = torch.floor(c.double() / self.grid_size).to(torch.int32)
+            grid = grid - grid.min(dim=0).values
+            out = self.model({"coord": c, "grid_coord": grid, "feat": feat[idx], "offset": offset})
+            per_point = out["seg_logits"][:, cls]
+            return float(per_point.mean()), per_point
+
+        kept = torch.arange(num_points, device=self.device)
+        best, _ = score_of(kept)
+        history = [best]
+        floor = max(16, int(num_points * float(keep_floor)))
+        accepted = 0
+        r2 = float(radius) ** 2
+
+        for it in range(int(iters)):
+            pts = coord[kept]
+            # Bite from the outside: the candidate centre is drawn from the
+            # points furthest from the centroid, so the cube is carved rather
+            # than hollowed out.
+            d = ((pts - pts.mean(dim=0)) ** 2).sum(dim=1)
+            shell = torch.topk(d, max(1, int(kept.numel() * 0.3))).indices
+            centre = pts[shell[torch.randint(0, shell.numel(), (1,), generator=g, device=self.device)]]
+
+            gone = ((pts - centre) ** 2).sum(dim=1) <= r2
+            if int(gone.sum()) == 0 or kept.numel() - int(gone.sum()) < floor:
+                continue
+            trial = kept[~gone]
+            value, _ = score_of(trial)
+            if value > best:
+                kept, best = trial, value
+                accepted += 1
+            history.append(best)
+            if on_progress and ((it + 1) % 20 == 0 or it + 1 == int(iters)):
+                on_progress(it + 1, int(iters), best)
+
+        idx = kept.cpu().numpy()
+        occupancy = np.zeros(num_points, dtype=np.float32)
+        occupancy[idx] = 1.0
+        return {
+            "coord": coord.float().cpu().numpy(),
+            "feat": feat.float().cpu().numpy(),
+            "occupancy": occupancy,
+            "feat_keys": keys,
+            "history": history,
+            "class": cls,
+            "side": 0,
+            "spacing": float(accepted),
+            "occupied": int(idx.size),
+        }
+
+    @torch.inference_mode()
+    def feature_es(self, target_class, num_points=4096, iters=150, extent=2.0,
+                   sigma=0.05, lr=0.3, population=20, seed=0, on_progress=None):
+        """
+        Natural evolution strategies, where the hill climb stalls.
+
+        A (1+1) climb only ever asks "better or worse", which carries one bit per
+        forward -- hopeless across tens of thousands of coordinates. This draws a
+        population of perturbations instead, in antithetic pairs, and combines
+        them weighted by *how much* each one helped. That is an estimate of the
+        gradient built only from forward passes, which is the whole point: the
+        real gradient does not exist here because position reaches the backbone
+        as an integer index and a sort order.
+
+        Costs `population` forwards per step, so it is slower per step than the
+        climb and very much faster per unit of progress.
+        """
+        cls, keys, width = self._fv_checks(target_class)
+        g = torch.Generator(device=self.device).manual_seed(int(seed))
+        coord, feat = self._fv_cloud(keys, width, num_points, extent, g)
+        offset = torch.tensor([num_points], dtype=torch.int64, device=self.device)
+        score = self._fv_scorer(cls, offset)
+
+        pairs = max(1, int(population) // 2)
+        history = [score(coord, feat)]
+        for it in range(int(iters)):
+            noise_c, noise_f, rewards = [], [], []
+            for _ in range(pairs):
+                nc = torch.randn(coord.shape, generator=g, device=self.device)
+                nf = torch.randn(feat.shape, generator=g, device=self.device)
+                # Antithetic: the same perturbation both ways, which cancels most
+                # of the variance in the estimate for no extra draw.
+                for sign in (1.0, -1.0):
+                    trial_f = self._fv_clamp(feat + sign * sigma * nf, keys)
+                    rewards.append(score(coord + sign * sigma * nc, trial_f))
+                noise_c.append(nc)
+                noise_f.append(nf)
+
+            r = torch.tensor(rewards, device=self.device).view(pairs, 2)
+            # Standardised, so the step size does not ride on the logit's scale.
+            adv = (r[:, 0] - r[:, 1]) / 2
+            adv = (adv - adv.mean()) / adv.std().clamp(min=1e-8)
+            gc = torch.zeros_like(coord)
+            gf = torch.zeros_like(feat)
+            for i in range(pairs):
+                gc += adv[i] * noise_c[i]
+                gf += adv[i] * noise_f[i]
+            # Step proportional to sigma, along the mean estimated direction. The
+            # textbook lr/(n*sigma) assumes a small lr; here it put 1.8 m of
+            # motion per iteration into a 2 m cube and blew the cloud apart.
+            scale = float(lr) * float(sigma) / pairs
+            coord = coord + scale * gc
+            feat = self._fv_clamp(feat + scale * gf, keys)
+
+            history.append(score(coord, feat))
+            if on_progress and ((it + 1) % 10 == 0 or it + 1 == int(iters)):
+                on_progress(it + 1, int(iters), history[-1])
+
+        return {
+            "coord": coord.float().cpu().numpy(),
+            "feat": feat.float().cpu().numpy(),
+            "occupancy": np.ones(num_points, dtype=np.float32),
+            "feat_keys": keys,
+            "history": history,
+            "class": cls,
+            "side": 0,
+            "spacing": float(sigma),
+            "occupied": int(num_points),
+        }
+
+    @torch.inference_mode()
+    def feature_search(self, target_class, num_points=4096, iters=600, extent=2.0,
+                       sigma=0.05, colour_sigma=0.05, fraction=0.05, seed=0,
+                       on_progress=None):
+        """
+        The same question as `feature_viz`, asked without gradients.
+
+        A (1+1) hill climb: jitter a slice of the cloud -- positions and colours
+        -- keep the change if the class logit went up, throw it away if it did
+        not. One forward pass per step and no backward at all, which is what
+        makes it work where the gradient does not: positions reach the backbone
+        only as integer voxel indices and a sort order, and neither has a
+        derivative, but both respond perfectly well to simply being tried.
+
+        The step size follows the 1/5th rule -- grow it while changes are being
+        accepted, shrink it when they stop landing -- so a run does not have to
+        be told how far to move.
+        """
+        cls = int(target_class)
+        if not 0 <= cls < self.num_classes:
+            raise ValueError(f"class {cls} is outside this model's 0..{self.num_classes - 1}")
+        keys = self._feat_keys()
+        width = 3 * len(keys)
+        if width == 0:
+            raise ValueError("this config collects no `feat`, so there is nothing to search")
+        if any(k.endswith("coord") for k in keys):
+            raise ValueError(f"this config collects {keys} -- position as a feature is not wired up")
+        if self.grid_size is None:
+            raise ValueError("feature search needs a grid size; pass --grid-size")
+
+        g = torch.Generator(device=self.device).manual_seed(int(seed))
+        rand = lambda *shape: torch.rand(shape, generator=g, device=self.device)
+        coord = (rand(num_points, 3) - 0.5) * float(extent)
+        feat = rand(num_points, width)
+        for i, key in enumerate(keys):
+            if key == "normal":
+                block = feat[:, i * 3:i * 3 + 3] * 2 - 1
+                feat[:, i * 3:i * 3 + 3] = block / block.norm(dim=1, keepdim=True).clamp(min=1e-6)
+        offset = torch.tensor([num_points], dtype=torch.int64, device=self.device)
+
+        def score_of(c, f):
+            grid = torch.floor(c.double() / self.grid_size).to(torch.int32)
+            grid = grid - grid.min(dim=0).values
+            logits = self.model({"coord": c, "grid_coord": grid, "feat": f, "offset": offset})
+            return float(logits["seg_logits"][:, cls].mean())
+
+        best = score_of(coord, feat)
+        history = [best]
+        step = float(sigma)
+        accepted = 0
+        window = 20
+
+        for it in range(int(iters)):
+            # Mutate a slice, not the whole cloud: a change small enough to be
+            # judged is a change to a few points.
+            k = max(1, int(num_points * float(fraction)))
+            idx = torch.randint(0, num_points, (k,), generator=g, device=self.device)
+            trial_coord, trial_feat = coord.clone(), feat.clone()
+            trial_coord[idx] += torch.randn((k, 3), generator=g, device=self.device) * step
+            trial_feat[idx] += torch.randn((k, width), generator=g, device=self.device) * float(colour_sigma)
+            for i, key in enumerate(keys):
+                cols = slice(i * 3, i * 3 + 3)
+                if key == "color":
+                    trial_feat[:, cols].clamp_(0.0, 1.0)
+                elif key == "normal":
+                    trial_feat[:, cols] /= trial_feat[:, cols].norm(dim=1, keepdim=True).clamp(min=1e-6)
+
+            trial = score_of(trial_coord, trial_feat)
+            if trial > best:
+                coord, feat, best = trial_coord, trial_feat, trial
+                accepted += 1
+            history.append(best)
+
+            if (it + 1) % window == 0:
+                # 1/5th rule: too many accepts means the step is timid.
+                step = min(step * 1.3, float(extent) / 4) if accepted > window / 5 else max(step / 1.3, 1e-4)
+                accepted = 0
+            if on_progress and ((it + 1) % 25 == 0 or it + 1 == int(iters)):
+                on_progress(it + 1, int(iters), best)
+
+        return {
+            "coord": coord.float().cpu().numpy(),
+            "feat": feat.float().cpu().numpy(),
+            "occupancy": np.ones(num_points, dtype=np.float32),
+            "feat_keys": keys,
+            "history": history,
+            "class": cls,
+            "side": 0,
+            "spacing": float(step),
+            "occupied": int(num_points),
+        }
+
     # -- ablation ----------------------------------------------------------
 
     def ablation(
