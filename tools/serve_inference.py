@@ -280,6 +280,11 @@ class InferenceService:
 
     def handle(self, header, arrays, log):
         kind = header.get("request") or "predict"
+        # Feature visualisation starts from noise, so it is the one request that
+        # carries no scene at all.
+        if kind == "feature_viz":
+            with self.lock:
+                return self._feature_viz(header, log)
         data_dict = arrays_to_data_dict(arrays, name=str(header.get("scene", "scene")))
         with self.lock:
             if kind == "saliency":
@@ -320,13 +325,17 @@ class InferenceService:
     def _ceteris(self, header, arrays, data_dict, log):
         spec = header["ceteris_paribus"]
         mask = self._mask(arrays, data_dict)
-        offsets = spec["offsets"]
+        # A rotation sweep carries its angles (radians) in its own block.
+        rotation = spec.get("rotation")
+        offsets = rotation["angles"] if rotation else spec["offsets"]
         log(f"  ceteris paribus: instance {spec.get('instance')}, "
-            f"{int(mask.sum()):,} masked points, {len(offsets)} positions, one request")
+            f"{int(mask.sum()):,} masked points, {len(offsets)} "
+            f"{'angles' if rotation else 'positions'}, one request")
 
         out = self.engine.ceteris_paribus(
             data_dict, mask, spec.get("direction", [0, 0, 1]), offsets,
             on_progress=lambda i, total: log(f"    position {i}/{total}"),
+            rotation_axis=rotation["axis"] if rotation else None,
         )
         # `logits`, not `probs`: one forward per position, sent raw, and the
         # viewer applies the softmax itself when it plots a class.
@@ -335,6 +344,9 @@ class InferenceService:
             num_points=int(header.get("num_points", data_dict["coord"].shape[0])),
             classes=self.classes,
             class_names=self.class_names,
+            # Says the rotation was honoured, so a service that ignores the block
+            # fails loudly instead of returning a flat curve.
+            rotated=bool(rotation),
         )
 
     # -- saliency --------------------------------------------------------
@@ -416,6 +428,113 @@ class InferenceService:
         if isinstance(self.class_names, (list, tuple)) and 0 <= int(value) < len(self.class_names):
             return self.class_names[int(value)]
         return f"class {value}"
+
+    # -- feature visualisation -------------------------------------------
+
+    def _feature_viz(self, header, log):
+        spec = header.get("feature_viz", {})
+        cls = int(spec["class"])
+        log(f"  feature viz: {self._name(cls)}, {spec.get('points', 4096)} points, "
+            f"{spec.get('steps', 300)} steps")
+
+        mode = spec.get("mode", "occupancy")
+        if mode in ("grow", "plane", "shell"):
+            out = self.engine.feature_grow(
+                cls,
+                seeds=int(spec.get("seeds", 10)),
+                add=int(spec.get("add", 4)),
+                iters=int(spec.get("steps", 400)),
+                extent=float(spec.get("extent", 1.0)),
+                radius=float(spec.get("radius", 0.01)),
+                max_points=int(spec.get("points", 4096)),
+                population=int(spec.get("population", 1)),
+                kind=mode,
+                jitter=float(spec.get("jitter", 0.0)),
+                saturation=int(spec.get("saturation", 12)),
+                seed=int(spec.get("seed", 0)),
+                on_progress=lambda i, total, score: log(f"    step {i}/{total}  logit {score:.3f}"),
+            )
+            return self._feature_viz_reply(out, mode, log)
+        if mode == "prune":
+            out = self.engine.feature_prune(
+                cls,
+                num_points=int(spec.get("points", 16384)),
+                iters=int(spec.get("steps", 300)),
+                extent=float(spec.get("extent", 1.0)),
+                radius=float(spec.get("radius", 0.08)),
+                keep_floor=float(spec.get("keep_floor", 0.1)),
+                seed=int(spec.get("seed", 0)),
+                on_progress=lambda i, total, score: log(f"    step {i}/{total}  logit {score:.3f}"),
+            )
+            return self._feature_viz_reply(out, mode, log)
+        if mode == "es":
+            out = self.engine.feature_es(
+                cls,
+                num_points=int(spec.get("points", 4096)),
+                iters=int(spec.get("steps", 150)),
+                extent=float(spec.get("extent", 2.0)),
+                sigma=float(spec.get("sigma", 0.05)),
+                lr=float(spec.get("lr", 0.3)),
+                population=int(spec.get("population", 20)),
+                seed=int(spec.get("seed", 0)),
+                on_progress=lambda i, total, score: log(f"    step {i}/{total}  logit {score:.3f}"),
+            )
+            return self._feature_viz_reply(out, mode, log)
+        if mode == "search":
+            out = self.engine.feature_search(
+                cls,
+                num_points=int(spec.get("points", 4096)),
+                iters=int(spec.get("steps", 600)),
+                extent=float(spec.get("extent", 2.0)),
+                sigma=float(spec.get("sigma", 0.05)),
+                colour_sigma=float(spec.get("colour_sigma", 0.05)),
+                fraction=float(spec.get("fraction", 0.05)),
+                seed=int(spec.get("seed", 0)),
+                on_progress=lambda i, total, score: log(f"    step {i}/{total}  logit {score:.3f}"),
+            )
+            return self._feature_viz_reply(out, mode, log)
+
+        out = self.engine.feature_viz(
+            cls,
+            num_points=int(spec.get("points", 4096)),
+            steps=int(spec.get("steps", 300)),
+            lr=float(spec.get("lr", 0.05)),
+            extent=float(spec.get("extent", 2.0)),
+            seed=int(spec.get("seed", 0)),
+            sparsity=float(spec.get("sparsity", 0.5)),
+            on_progress=lambda i, total, score: log(f"    step {i}/{total}  logit {score:.3f}"),
+        )
+        return self._feature_viz_reply(out, mode, log)
+
+    def _feature_viz_reply(self, out, mode, log):
+        log(f"    logit {out['history'][0]:.3f} -> {out['history'][-1]:.3f}, "
+            f"{out['occupied']}/{out['coord'].shape[0]} points kept")
+
+        # xyz as [3, N] like every other reply; feat stays [N, C] because its
+        # width is whatever the config collects.
+        return encode(
+            {
+                "xyz": np.ascontiguousarray(out["coord"].T, dtype=np.float32),
+                "feat": np.ascontiguousarray(out["feat"], dtype=np.float32),
+                "history": np.asarray(out["history"], dtype=np.float32),
+                "occupancy": np.asarray(out["occupancy"], dtype=np.float32),
+            },
+            num_points=int(out["coord"].shape[0]),
+            classes=self.classes,
+            class_names=self.class_names,
+            feature_viz={
+                "mode": mode,
+                "dims": out.get("dims"),
+                "min_spacing": out.get("min_spacing"),
+                "class": out["class"],
+                "feat_keys": list(out["feat_keys"]),
+                "side": out["side"],
+                "spacing": out["spacing"],
+                "occupied": out["occupied"],
+                "start": out["history"][0],
+                "end": out["history"][-1],
+            },
+        )
 
     # -- shared ----------------------------------------------------------
 
