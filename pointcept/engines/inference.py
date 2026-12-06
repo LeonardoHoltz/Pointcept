@@ -38,6 +38,7 @@ Three request kinds are served:
 Author: written for the pc-seg-interpretability viewer.
 """
 
+import contextlib
 import copy
 from collections import OrderedDict
 
@@ -377,6 +378,29 @@ class InferenceEngine:
         )
         return noise * tensor.std(0, keepdim=True) + tensor.mean(0, keepdim=True)
 
+    @contextlib.contextmanager
+    def _differentiable(self):
+        """
+        Lets gradients through spconv layers, which otherwise drop them.
+
+        In eval mode spconv runs its raw inference kernel (`ops.implicit_gemm`),
+        which records no autograd -- so every strided, inverse or 3x3 sparse conv
+        hands back no gradient, and a SpUNet's attribution only ever reaches the
+        object and its immediate neighbours through the residual 1x1 paths.
+        Flipping just the conv modules to training mode selects the autograd
+        kernel; BatchNorm and dropout stay in eval, so the forward is unchanged.
+        """
+        convs = [m for m in self.model.modules()
+                 if type(m).__module__.startswith("spconv") and hasattr(m, "subm")]
+        for m in convs:
+            m.training = True
+        try:
+            with torch.enable_grad():
+                yield
+        finally:
+            for m in convs:
+                m.training = False
+
     def _tracked_inputs(self, input_dict, mode):
         keys = ("feat", "coord") if mode == "both" else (mode,)
         tracked = []
@@ -455,7 +479,7 @@ class InferenceEngine:
         }
         inputs = {key: x for key, x in tracked}
 
-        with torch.enable_grad():
+        with self._differentiable():
             if method == "integrated":
                 # The path integral, by the trapezoid rule over `steps` points.
                 totals = {key: torch.zeros_like(x) for key, x in inputs.items()}
@@ -629,7 +653,7 @@ class InferenceEngine:
 
         opt = torch.optim.Adam([feat, alpha], lr=float(lr))
         history = []
-        with torch.enable_grad():
+        with self._differentiable():
             for step in range(int(steps)):
                 occ = torch.sigmoid(alpha)
                 logits = self.model({
